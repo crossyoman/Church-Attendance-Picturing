@@ -98,13 +98,27 @@ const Camera = {
     ctx.restore();
   },
 
-  /** 약 500KB 이하가 되도록 JPEG 품질을 조절 */
+  /** 서버(Google Sheets 10청크 45만자)에 손실 없이 저장되도록 약 280KB 이하로 JPEG 압축 */
   async toBlob(canvas) {
-    let q = 0.88, blob = null;
-    for (let i = 0; i < 7; i++) {
-      blob = await new Promise(r => canvas.toBlob(r, 'image/jpeg', q));
-      if (blob.size <= CONFIG.photoMaxBytes) break;
-      q -= 0.1;
+    const maxBytes = CONFIG.photoMaxBytes || (280 * 1024);
+    let src = canvas;
+    let blob = null;
+    for (let step = 0; step < 4; step++) {
+      let q = step === 0 ? 0.85 : 0.78;
+      for (let i = 0; i < 6; i++) {
+        blob = await new Promise(r => src.toBlob(r, 'image/jpeg', q));
+        if (blob && blob.size <= maxBytes) return blob;
+        q -= 0.09;
+        if (q < 0.38) break;
+      }
+      // 품질 조정만으로 부족하면 해상도를 단계적으로 축소해 반드시 한도 이내로 맞춤
+      const nw = Math.max(480, Math.round(src.width * 0.82));
+      const nh = Math.max(480, Math.round(src.height * 0.82));
+      if (nw === src.width && nh === src.height) break;
+      const c2 = document.createElement('canvas');
+      c2.width = nw; c2.height = nh;
+      c2.getContext('2d').drawImage(src, 0, 0, nw, nh);
+      src = c2;
     }
     return blob;
   },

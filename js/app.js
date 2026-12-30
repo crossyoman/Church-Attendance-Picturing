@@ -37,6 +37,7 @@ const Modal = {
 const App = {
   el: null,
   state: { screen: null },
+  _enteringAdmin: false,
   idleTimer: null, clockTimer: null, doneTimer: null,
   lastDischargeCheck: null,
 
@@ -118,12 +119,16 @@ const App = {
     };
     tick(); this.clockTimer = setInterval(tick, 10000);
     $('#home').onclick = async () => {
+      if (this.state.screen !== 'home' || this._enteringAdmin || Modal.root().children.length > 0) return;
       Sound.unlock();
       if (!(await Store.isDeviceAuthorized())) {
+        if (this.state.screen !== 'home' || this._enteringAdmin) return;
         return Modal.alert('⛔ <b>출석체크 불가 안내</b><br><br>천군교회 예배당에 설치된 <b>공식 출석 단말기(공기계)</b>에서만 출석이 가능합니다.<br>개인 스마트폰으로는 출석체크를 진행할 수 없습니다.<br><br><span class="muted small">(예배당 공기계라면 우측 하단 [목사님 전용] 메뉴에서 단말기를 승인해 주세요)</span>');
       }
+      if (this.state.screen !== 'home' || this._enteringAdmin) return;
       this.units();
     };
+    $('#pastor-btn').onpointerdown = e => { e.stopPropagation(); };
     $('#pastor-btn').onclick = e => { e.stopPropagation(); this.adminLogin(); };
   },
 
@@ -419,6 +424,9 @@ const App = {
       <div class="keypad">${keys.map(k => `<button type="button" data-k="${k}">${k}</button>`).join('')}</div>`, 'pin');
     const dots = $$('.pin-dots span', w);
     const paint = () => dots.forEach((d, i) => d.classList.toggle('on', i < code.length));
+    // 모달 배경/종료 터치가 뒤쪽 #home 화면으로 전파(고스트 클릭)되지 않도록 차단
+    w.onclick = e => { e.stopPropagation(); };
+    w.onpointerup = e => { e.stopPropagation(); };
 
     $$('.keypad button', w).forEach(b => {
       const handlePress = e => {
@@ -427,7 +435,8 @@ const App = {
         if (locked) return;
         const k = b.dataset.k;
         if (k === '취소') {
-          Modal.close(w);
+          locked = true;
+          setTimeout(() => Modal.close(w), 60);
           return;
         }
         if (k === '⌫') {
@@ -440,12 +449,15 @@ const App = {
         if (code.length === 4) {
           if (code === targetPw) {
             locked = true;
+            this._enteringAdmin = true;
             // 목사님 전용 진입 시 입력한 PIN을 백엔드 세션 비밀번호로도 자동 기억하여 삭제/수정 시 이중 비밀번호 창이 뜨지 않게 함
             if (typeof Backend !== 'undefined' && !Backend.sessionBackendPw) {
               Backend.sessionBackendPw = code;
             }
+            // 모달을 닫기 전에 먼저 관리자 화면으로 동기 전환해, 손가락을 뗄 때 뒤의 #home(출석 단말기)으로 클릭이 새어 나가는 현상을 원천 차단
+            Admin.showLoadingShell();
             Modal.close(w);
-            Admin.open();
+            Admin.open().finally(() => { this._enteringAdmin = false; });
           } else {
             locked = true;
             $('.pin-dots', w).classList.add('shake');
@@ -459,8 +471,9 @@ const App = {
           }
         }
       };
-      // 모바일 빠른 연속 터치 시 click 누락 방지 (pointerdown 즉시 반응)
+      // 모바일 빠른 연속 터치 시 click 누락 방지 (pointerdown 즉시 반응) + 뒤따르는 click 고스트 전파 차단
       b.onpointerdown = handlePress;
+      b.onclick = e => { e.preventDefault(); e.stopPropagation(); };
     });
   },
 };

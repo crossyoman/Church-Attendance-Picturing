@@ -387,8 +387,9 @@ const Store = {
       unitLabel: unitLabel(m), memberName: m.name,
       manual, reason, hasPhoto: !!blob, createdAt: Date.now(),
     };
-    await DB.put('attendance', a);
+    // 사진을 먼저 로컬 IndexedDB에 안전하게 기록한 뒤 출석 행과 동기화 큐에 등록
     if (blob) await DB.put('photos', blob, a.id);
+    await DB.put('attendance', a);
     if (typeof Backend !== 'undefined') {
       await Backend.enqueue('recordAttendance', { attendance: a });
     }
@@ -572,13 +573,17 @@ const Store = {
     return null;
   },
 
-  async getPhoto(id) {
-    const local = await DB.get('photos', id);
-    if (local) return local;
-    if (typeof Backend !== 'undefined') {
-      return Backend.fetchPhotoAndCache(id);
+  async getPhoto(id, forceServer = false) {
+    if (!forceServer) {
+      const local = await DB.get('photos', id);
+      if (local && local.size >= 100) return local;
     }
-    return null;
+    if (typeof Backend !== 'undefined') {
+      const fetched = await Backend.fetchPhotoAndCache(id, forceServer);
+      if (fetched) return fetched;
+    }
+    const fallback = await DB.get('photos', id);
+    return (fallback && fallback.size >= 100) ? fallback : null;
   },
 
   async recentManual(limit = 30) {

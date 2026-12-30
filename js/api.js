@@ -11,6 +11,10 @@ const Backend = {
   serverStatus: null,
   sessionBackendPw: '', // 현재 관리자 세션에서 인증된 백엔드 비밀번호 (잠그고 나가면 초기화)
   photoInflight: {},
+  _photoQueueRunning: 0,
+  _photoQueueWaiters: [],
+  _repairingPhotos: false,
+  MAX_SERVER_DATAURL_LEN: 420000, // Google Sheets photos 시트 10청크(450,000자) 안전 상한
 
   lockSession() {
     this.sessionBackendPw = '';
@@ -24,6 +28,49 @@ const Backend = {
       fr.onerror = () => reject(fr.error);
       fr.readAsDataURL(blob);
     });
+  },
+
+  /**
+   * 서버(Google Sheets 10청크=450,000자)에 잘리지 않고 100% 보존되도록
+   * 420,000자 초과 시 클라이언트에서 JPEG 재압축/리사이즈 후 dataURL 반환
+   */
+  async blobToSafeDataURL(blob) {
+    if (!blob) return null;
+    const rawUrl = await this.blobToDataURL(blob);
+    if (!rawUrl || rawUrl.length <= this.MAX_SERVER_DATAURL_LEN) return rawUrl;
+    if (typeof document === 'undefined' || typeof Image === 'undefined') return rawUrl;
+    try {
+      const img = await new Promise((resolve, reject) => {
+        const objUrl = URL.createObjectURL(blob);
+        const im = new Image();
+        im.onload = () => { URL.revokeObjectURL(objUrl); resolve(im); };
+        im.onerror = e => { URL.revokeObjectURL(objUrl); reject(e); };
+        im.src = objUrl;
+      });
+      let w = img.naturalWidth || img.width || 960;
+      let h = img.naturalHeight || img.height || 1280;
+      const maxInit = 1280;
+      if (Math.max(w, h) > maxInit) {
+        const sc = maxInit / Math.max(w, h);
+        w = Math.round(w * sc);
+        h = Math.round(h * sc);
+      }
+      for (let step = 0; step < 5; step++) {
+        const c = document.createElement('canvas');
+        c.width = w; c.height = h;
+        c.getContext('2d').drawImage(img, 0, 0, w, h);
+        for (const q of [0.80, 0.70, 0.60, 0.50, 0.42]) {
+          const url = c.toDataURL('image/jpeg', q);
+          if (url && url.length <= this.MAX_SERVER_DATAURL_LEN) return url;
+        }
+        w = Math.max(420, Math.round(w * 0.8));
+        h = Math.max(420, Math.round(h * 0.8));
+      }
+      return rawUrl;
+    } catch (e) {
+      console.warn('[Backend.blobToSafeDataURL fallback]', e);
+      return rawUrl;
+    }
   },
 
   async dataURLToBlob(dataUrl) {
@@ -185,10 +232,13 @@ const Backend = {
                   progressed = true;
                   continue;
                 }
-                if (latestAtt) payload.attendance = latestAtt;
+                if (latestAtt) payload.attendance = { ...latestAtt };
                 if (attId && !payload.photoDataUrl) {
                   const blob = await DB.get('photos', attId);
-                  if (blob) payload.photoDataUrl = await this.blobToDataURL(blob);
+                  if (blob && blob.size >= 100) {
+                    payload.photoDataUrl = await this.blobToSafeDataURL(blob);
+                    if (payload.attendance) payload.attendance.photoSyncedV2 = true;
+                  }
                 }
               }
 
@@ -196,13 +246,27 @@ const Backend = {
                 const photos = {};
                 for (const attId of payload.warning.attendanceIds || []) {
                   const blob = await DB.get('photos', attId);
-                  if (blob) photos[attId] = await this.blobToDataURL(blob);
+                  if (blob && blob.size >= 100) photos[attId] = await this.blobToSafeDataURL(blob);
                 }
                 payload.photos = photos;
               }
 
               const pw = this.sessionBackendPw || item.backendPassword || '';
               const res = await this.call(item.action, payload, null, pw);
+
+              if ((item.action === 'recordAttendance' || item.action === 'replacePhoto') && payload.attendance) {
+                if (payload.photoDataUrl && !res.photoFileId) {
+                  throw new Error('서버에 사진 저장이 확인되지 않아 다시 시도합니다.');
+                }
+                const attId = payload.attendance.id;
+                const curAtt = attId ? await DB.get('attendance', attId) : null;
+                if (curAtt && res.photoFileId) {
+                  curAtt.photoFileId = res.photoFileId;
+                  curAtt.hasPhoto = true;
+                  curAtt.photoSyncedV2 = true;
+                  await DB.put('attendance', curAtt);
+                }
+              }
 
               if (item.action === 'addWarning' && res.emailSent && payload.warning) {
                 const w = await DB.get('warnings', payload.warning.id);
@@ -315,6 +379,8 @@ const Backend = {
       if (typeof Store !== 'undefined' && Store.ensureHistorySeeded) {
         await Store.ensureHistorySeeded(true);
       }
+      // 이 기기(예: 예배당 카메라 공기계)에만 있고 서버에 누락·절단된 사진이 있으면 백그라운드로 자동 복구 전송
+      this.repairMissingPhotosOnServer().catch(err => console.warn('[Backend.repairMissingPhotosOnServer]', err));
       return true;
     } catch (e) {
       console.warn('[Backend.syncFromServerIfChanged]', e);
@@ -324,27 +390,118 @@ const Backend = {
     }
   },
 
-  /** 로컬에 없는 사진을 서버(Google Drive)에서 가져와 캐시 */
-  async fetchPhotoAndCache(attId) {
-    if (!attId || !(await this.isConfigured())) return null;
-    if (this.photoInflight[attId]) return this.photoInflight[attId];
+  /**
+   * 이 기기(로컬 IndexedDB photos)에는 사진이 남아있지만 서버에 누락되었거나(photoFileId 없음)
+   * 기존 45만자 한도 초과로 잘렸을 가능성이 있는(>315KB & 미검증) 사진을 안전 압축 후 서버로 자동 재전송
+   * - verifyOnServer: true 이면 수동 복구 버튼용으로, 서버에 실제 사진 데이터가 비어있는 항목도 교차 검증해 재업로드
+   */
+  async repairMissingPhotosOnServer({ verifyOnServer = false, onProgress = null } = {}) {
+    if (this._repairingPhotos) return { queued: 0, checked: 0, uploaded: 0 };
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return { queued: 0, checked: 0, uploaded: 0 };
+    if (!(await this.isConfigured())) return { queued: 0, checked: 0, uploaded: 0 };
 
-    this.photoInflight[attId] = (async () => {
+    this._repairingPhotos = true;
+    try {
+      const [atts, queue] = await Promise.all([DB.all('attendance'), DB.all('syncQueue')]);
+      const queuedAttIds = new Set(
+        queue
+          .filter(i => (i.action === 'recordAttendance' || i.action === 'replacePhoto') && i.payload && i.payload.attendance && i.payload.attendance.id)
+          .map(i => String(i.payload.attendance.id))
+      );
+
+      // 최신 출석부터 우선 점검
+      const targets = atts
+        .filter(a => a && a.id && a.hasPhoto)
+        .sort((a, b) => (b.ts || 0) - (a.ts || 0));
+
+      let queued = 0;
+      let checked = 0;
+      for (let i = 0; i < targets.length; i++) {
+        const a = targets[i];
+        if (queuedAttIds.has(String(a.id))) continue;
+        const blob = await DB.get('photos', a.id);
+        if (!blob || blob.size < 100) continue;
+        checked++;
+        if (onProgress) onProgress(i + 1, targets.length, `사진 상태 점검 중 (${i + 1}/${targets.length})…`);
+
+        let needsUpload = !a.photoFileId || (blob.size > 315 * 1024 && !a.photoSyncedV2);
+        if (!needsUpload && verifyOnServer) {
+          try {
+            const chk = await this.call('getPhoto', { id: a.id });
+            if (!chk || !chk.dataUrl || chk.dataUrl.length < 200) needsUpload = true;
+          } catch (e) {
+            // 일시 통신 오류는 스킵
+          }
+        }
+        if (!needsUpload) continue;
+
+        // replacePhoto 액션은 백엔드 비밀번호 없이도 서버에 사진 저장 + photoFileId 기록이 가능하며 기존 출석 시간/재촬영 수를 보존
+        const updatedAtt = { ...a, hasPhoto: true, photoSyncedV2: true };
+        await DB.put('attendance', updatedAtt);
+        await this.enqueue('replacePhoto', { attendance: updatedAtt });
+        queuedAttIds.add(String(a.id));
+        queued++;
+      }
+      if (queued > 0) {
+        if (onProgress) onProgress(targets.length, targets.length, `누락 사진 ${queued}장 서버로 전송 중…`);
+        await this.flush();
+      }
+      return { queued, checked };
+    } finally {
+      this._repairingPhotos = false;
+    }
+  },
+
+  /** 동시 사진 다운로드 개수 제한 (Google Apps Script ScriptLock 경합/타임아웃 방지) */
+  _acquirePhotoSlot() {
+    if (this._photoQueueRunning < 3) {
+      this._photoQueueRunning++;
+      return Promise.resolve();
+    }
+    return new Promise(resolve => this._photoQueueWaiters.push(resolve));
+  },
+  _releasePhotoSlot() {
+    const next = this._photoQueueWaiters.shift();
+    if (next) next();
+    else this._photoQueueRunning = Math.max(0, this._photoQueueRunning - 1);
+  },
+
+  /** 로컬에 없는 사진을 서버(Google Sheets)에서 가져와 캐시 (동시성 제어 + 일시 오류 자동 재시도) */
+  async fetchPhotoAndCache(attId, forceRefresh = false) {
+    if (!attId || !(await this.isConfigured())) return null;
+    if (!forceRefresh && this.photoInflight[attId]) return this.photoInflight[attId];
+
+    const task = (async () => {
+      await this._acquirePhotoSlot();
       try {
-        const res = await this.call('getPhoto', { id: attId });
-        if (!res.dataUrl) return null;
-        const blob = await this.dataURLToBlob(res.dataUrl);
-        if (blob) await DB.put('photos', blob, attId);
-        return blob;
-      } catch (e) {
-        console.warn('[Backend.fetchPhotoAndCache]', attId, e);
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            const res = await this.call('getPhoto', { id: attId });
+            if (!res.dataUrl) return null;
+            const blob = await this.dataURLToBlob(res.dataUrl);
+            if (blob && blob.size >= 100) {
+              await DB.put('photos', blob, attId);
+              return blob;
+            }
+            return null;
+          } catch (e) {
+            if (attempt < 2) {
+              await sleep(400 * (attempt + 1));
+              continue;
+            }
+            console.warn('[Backend.fetchPhotoAndCache]', attId, e);
+            return null;
+          }
+        }
         return null;
       } finally {
-        delete this.photoInflight[attId];
+        this._releasePhotoSlot();
+        if (this.photoInflight[attId] === task) delete this.photoInflight[attId];
       }
     })();
 
-    return this.photoInflight[attId];
+    this.photoInflight[attId] = task;
+    return task;
   },
 
   /** 서버 연결 확인 및 일요일 13:00 자동 메일 발송 트리거 설치 (백엔드 비밀번호 필요) */
@@ -404,14 +561,19 @@ const Backend = {
       const k = photoKeys[i];
       if (onProgress) onProgress(i + 1, photoKeys.length, `인증 사진 업로드 중 (${i + 1}/${photoKeys.length})…`);
       const blob = await DB.get('photos', k);
-      if (!blob) continue;
-      const dataUrl = await this.blobToDataURL(blob);
+      if (!blob || blob.size < 100) continue;
+      const dataUrl = await this.blobToSafeDataURL(blob);
       const att = attMap[k];
       await this.adminCall('uploadPhoto', {
         attId: k,
         fileName: att ? att.fileName : k,
         photoDataUrl: dataUrl,
       });
+      if (att) {
+        att.photoFileId = String(k);
+        att.photoSyncedV2 = true;
+        await DB.put('attendance', att);
+      }
     }
 
     await DB.clear('syncQueue');
@@ -512,6 +674,7 @@ const Backend = {
     if (!(await this.isConfigured())) return;
     try {
       await this.syncFromServerIfChanged();
+      await this.repairMissingPhotosOnServer();
     } catch (e) {
       console.warn('[Backend.init]', e);
     }

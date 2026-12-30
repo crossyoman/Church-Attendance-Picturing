@@ -28,7 +28,7 @@ const CONFIG = {
 
   mileageUnit: 24,          // 예배 24회 = 마일리지(휴가) 1일
   longAbsentMonths: 3,      // 3개월 이상 미출석 → '오랜만에 왔어요' 명단으로
-  photoMaxBytes: 500 * 1024,// 사진 최대 용량 약 500KB
+  photoMaxBytes: 280 * 1024,// 사진 최대 용량 약 280KB (Base64 변환 시 서버 시트 45만자 한도 내 안전 보관)
   photoMaxSide: 1280,       // 사진 긴 변 최대 픽셀
   countdownSeconds: 0,      // 촬영 타이머 (0 = 버튼 누르는 즉시 찰칵)
   idleSeconds: 60,          // 아무 조작 없으면 첫 화면으로 (초)

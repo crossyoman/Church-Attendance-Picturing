@@ -20,7 +20,15 @@ const Admin = {
     ['settings', '⚙️ 설정'],
   ],
 
+  showLoadingShell() {
+    App.set('admin', `<div class="admin">
+      <header class="admin-head"><h2>목사님 전용</h2></header>
+      <section class="adm-body"><p class="muted" style="text-align:center;padding:2.5rem 0">목사님 전용 화면을 불러오는 중…</p></section>
+    </div>`);
+  },
+
   async open(tab) {
+    if (App.state.screen !== 'admin') this.showLoadingShell();
     if (typeof Backend !== 'undefined' && !tab) {
       try { await Backend.syncFromServerIfChanged(); } catch (e) { }
     }
@@ -67,6 +75,7 @@ const Admin = {
     const syncBtn = $('#adm-sync-now');
     if (syncBtn) syncBtn.onclick = async () => {
       syncBtn.disabled = true; syncBtn.textContent = '동기화 중…';
+      await Backend.repairMissingPhotosOnServer().catch(() => {});
       await Backend.syncFromServerIfChanged(true);
       const rem = await Backend.pendingCount();
       if (rem > 0) {
@@ -96,18 +105,336 @@ const Admin = {
     w.querySelector('[data-ok]').onclick = () => Modal.close(w);
   },
 
-  /** 출석 기록 썸네일 HTML 채우기 */
-  async fillThumbs(container, atts) {
+  /** 출석 기록 썸네일 HTML 채우기 (서버 사진 미수신 시 1탭 재시도 지원) */
+  async fillThumbs(container, atts, forceServer = false) {
     const parts = [];
     for (const a of atts) {
       if (a.hasPhoto) {
-        const b = await Store.getPhoto(a.id);
-        if (b) { parts.push(`<figure data-url="${this.thumbURL(b)}" data-cap="${esc(a.fileName)}"><img src="${this.urls[this.urls.length - 1]}"><figcaption>${esc(a.fileName)}</figcaption></figure>`); continue; }
+        const b = await Store.getPhoto(a.id, forceServer);
+        if (b) {
+          const url = this.thumbURL(b);
+          parts.push(`<figure data-url="${url}" data-cap="${esc(a.fileName)}" data-att-id="${esc(a.id)}"><img src="${url}" data-photo-id="${esc(a.id)}"><figcaption>${esc(a.fileName)}</figcaption></figure>`);
+          continue;
+        }
+        parts.push(`<figure class="nophoto" data-retry-att="${esc(a.id)}"><div><span>사진 미동기화</span><button type="button" class="btn small ghost" data-retry-btn="${esc(a.id)}" style="margin-top:.35rem;font-size:.72rem;padding:.2em .55em">🔄 다시 불러오기</button></div><figcaption>${esc(a.fileName)}</figcaption></figure>`);
+        continue;
       }
       parts.push(`<figure class="nophoto"><div>${a.manual ? '수동 보정<br>' + esc(a.reason || '') : '사진 없음'}</div><figcaption>${esc(a.fileName)}</figcaption></figure>`);
     }
     container.innerHTML = parts.join('');
     $$('figure[data-url]', container).forEach(f => f.onclick = () => this.showPhoto(f.dataset.url, f.dataset.cap));
+    // 손상/절단된 캐시 이미지가 로드 실패하면 서버에서 1회 자동 재요청
+    $$('img[data-photo-id]', container).forEach(img => {
+      img.onerror = async () => {
+        if (img.dataset.retried) return;
+        img.dataset.retried = '1';
+        const attObj = atts.find(x => String(x.id) === String(img.dataset.photoId));
+        if (!attObj) return;
+        const fresh = await Store.getPhoto(attObj.id, true);
+        if (fresh) {
+          const u = this.thumbURL(fresh);
+          img.src = u;
+          const fig = img.closest('figure');
+          if (fig) fig.dataset.url = u;
+        }
+      };
+    });
+    $$('[data-retry-btn]', container).forEach(btn => {
+      btn.onclick = async e => {
+        e.stopPropagation();
+        btn.disabled = true;
+        btn.textContent = '불러오는 중…';
+        await this.fillThumbs(container, atts, true);
+      };
+    });
+  },
+
+  /**
+   * 커스텀 달력 + 연·월·일 3컬럼 슬라이드 휠 날짜 선택기
+   * - 기본: 달력 보기 (날짜 바로 선택)
+   * - 상단 '0000년 00월 ▾' 클릭 시: 연·월·일 모두 슬라이드(스크롤 스냅)로 한 번에 선택 가능
+   */
+  openDatePicker({ value = '', min = '', max = '', title = '날짜 선택' } = {}) {
+    return new Promise(resolve => {
+      const today = todayStr();
+      const maxStr = max || '';
+      const minStr = min || '';
+      const clampDateStr = s => {
+        let out = normalizeDate(s) || today;
+        if (maxStr && out > maxStr) out = maxStr;
+        if (minStr && out < minStr) out = minStr;
+        return out;
+      };
+      const initStr = clampDateStr(value || today);
+      let [selY, selM, selD] = initStr.split('-').map(Number);
+      let viewY = selY;
+      let viewM = selM;
+      let mode = 'cal'; // 'cal' | 'wheel'
+
+      const maxParts = maxStr ? maxStr.split('-').map(Number) : null;
+      const minParts = minStr ? minStr.split('-').map(Number) : null;
+      const todayY = new Date().getFullYear();
+      const minYear = minParts ? minParts[0] : Math.min(2024, selY - 2, todayY - 2);
+      const maxYear = maxParts ? maxParts[0] : Math.max(selY + 2, todayY + 2);
+      const years = [];
+      for (let y = minYear; y <= maxYear; y++) years.push(y);
+
+      const daysInMonth = (y, m) => new Date(y, m, 0).getDate();
+      const curStr = () => `${selY}-${pad(selM)}-${pad(selD)}`;
+      const applySelClamp = () => {
+        const md = daysInMonth(selY, selM);
+        if (selD > md) selD = md;
+        const c = clampDateStr(curStr());
+        [selY, selM, selD] = c.split('-').map(Number);
+      };
+      const fmtPreview = s => {
+        const [y, m, d] = s.split('-').map(Number);
+        return `${y}년 ${m}월 ${d}일 (${weekdayOf(s)})`;
+      };
+
+      const w = Modal.open(`
+        <div class="dp-wrap">
+          <div class="dp-top-title">
+            <h3 style="margin:0;font-size:1.05rem">${esc(title)}</h3>
+            <span class="dp-preview-badge" id="dp-preview">${esc(fmtPreview(curStr()))}</span>
+          </div>
+          <div id="dp-body"></div>
+          <div class="dp-footer">
+            <button type="button" class="btn small ghost" id="dp-today">오늘</button>
+            <div style="display:flex;gap:.45rem">
+              <button type="button" class="btn ghost" id="dp-cancel">취소</button>
+              <button type="button" class="btn primary" id="dp-ok">✔ 확인</button>
+            </div>
+          </div>
+        </div>`, 'dp-modal');
+
+      const updatePreview = () => {
+        const el = $('#dp-preview', w);
+        if (el) el.textContent = fmtPreview(curStr());
+      };
+
+      const renderCal = () => {
+        const firstDow = new Date(viewY, viewM - 1, 1).getDay();
+        const totalDays = daysInMonth(viewY, viewM);
+        const canPrev = !minParts || (viewY > minParts[0] || (viewY === minParts[0] && viewM > minParts[1]));
+        const canNext = !maxParts || (viewY < maxParts[0] || (viewY === maxParts[0] && viewM < maxParts[1]));
+        const cells = [];
+        for (let i = 0; i < firstDow; i++) cells.push('<span class="dp-cell empty"></span>');
+        for (let d = 1; d <= totalDays; d++) {
+          const ds = `${viewY}-${pad(viewM)}-${pad(d)}`;
+          const disabled = (minStr && ds < minStr) || (maxStr && ds > maxStr);
+          const isSel = (viewY === selY && viewM === selM && d === selD);
+          const isToday = ds === today;
+          const dow = (firstDow + d - 1) % 7;
+          const dowCls = dow === 0 ? 'sun' : (dow === 6 ? 'sat' : '');
+          cells.push(`<button type="button" class="dp-cell ${dowCls} ${isSel ? 'on' : ''} ${isToday ? 'today' : ''}" data-dp-day="${d}" ${disabled ? 'disabled' : ''}>${d}</button>`);
+        }
+
+        $('#dp-body', w).innerHTML = `
+          <div class="dp-cal-head">
+            <button type="button" class="dp-nav-btn" id="dp-prev" ${canPrev ? '' : 'disabled'} aria-label="이전 달">‹</button>
+            <button type="button" class="dp-ym-btn" id="dp-ym-btn" title="눌러서 연·월·일 슬라이드 선택">
+              <span>${viewY}년 ${viewM}월</span> <span class="dp-ym-caret">▾</span>
+              <small>연·월·일 슬라이드</small>
+            </button>
+            <button type="button" class="dp-nav-btn" id="dp-next" ${canNext ? '' : 'disabled'} aria-label="다음 달">›</button>
+          </div>
+          <div class="dp-week-row">
+            <span class="sun">일</span><span>월</span><span>화</span><span>수</span><span>목</span><span>금</span><span class="sat">토</span>
+          </div>
+          <div class="dp-grid">${cells.join('')}</div>`;
+
+        $('#dp-prev', w).onclick = () => {
+          viewM--;
+          if (viewM < 1) { viewM = 12; viewY--; }
+          renderCal();
+        };
+        $('#dp-next', w).onclick = () => {
+          viewM++;
+          if (viewM > 12) { viewM = 1; viewY++; }
+          renderCal();
+        };
+        $('#dp-ym-btn', w).onclick = () => {
+          selY = viewY;
+          selM = viewM;
+          applySelClamp();
+          updatePreview();
+          mode = 'wheel';
+          renderWheel();
+        };
+        $$('[data-dp-day]', w).forEach(b => b.onclick = () => {
+          selY = viewY;
+          selM = viewM;
+          selD = Number(b.dataset.dpDay);
+          applySelClamp();
+          updatePreview();
+          renderCal();
+        });
+      };
+
+      const renderWheel = () => {
+        const ITEM_H = 44;
+        const totalDays = daysInMonth(selY, selM);
+        const months = Array.from({ length: 12 }, (_, i) => i + 1);
+        const days = Array.from({ length: totalDays }, (_, i) => i + 1);
+
+        $('#dp-body', w).innerHTML = `
+          <div class="dp-wheel-head">
+            <span style="font-weight:800;color:var(--navy);font-size:.92rem">연 · 월 · 일 슬라이드 선택</span>
+            <button type="button" class="btn small ghost" id="dp-back-cal">📅 달력 보기</button>
+          </div>
+          <div class="dp-wheel-box">
+            <div class="dp-wheel-highlight" aria-hidden="true"></div>
+            <div class="dp-wheel-cols">
+              <div class="dp-wheel-col" id="dp-w-y" data-wheel="y">
+                <div class="dp-wheel-pad"></div>
+                ${years.map(y => `<div class="dp-wheel-item ${y === selY ? 'on' : ''}" data-val="${y}">${y}년</div>`).join('')}
+                <div class="dp-wheel-pad"></div>
+              </div>
+              <div class="dp-wheel-col" id="dp-w-m" data-wheel="m">
+                <div class="dp-wheel-pad"></div>
+                ${months.map(m => {
+                  const dis = (maxParts && selY === maxParts[0] && m > maxParts[1]) || (minParts && selY === minParts[0] && m < minParts[1]);
+                  return `<div class="dp-wheel-item ${m === selM ? 'on' : ''} ${dis ? 'dis' : ''}" data-val="${m}">${m}월</div>`;
+                }).join('')}
+                <div class="dp-wheel-pad"></div>
+              </div>
+              <div class="dp-wheel-col" id="dp-w-d" data-wheel="d">
+                <div class="dp-wheel-pad"></div>
+                ${days.map(d => {
+                  const ds = `${selY}-${pad(selM)}-${pad(d)}`;
+                  const dis = (maxStr && ds > maxStr) || (minStr && ds < minStr);
+                  return `<div class="dp-wheel-item ${d === selD ? 'on' : ''} ${dis ? 'dis' : ''}" data-val="${d}">${d}일</div>`;
+                }).join('')}
+                <div class="dp-wheel-pad"></div>
+              </div>
+            </div>
+          </div>
+          <p class="muted" style="margin:.45rem 0 0;font-size:.78rem;text-align:center">위아래로 밀거나(슬라이드) 항목을 눌러 연·월·일을 한 번에 고르세요.</p>`;
+
+        const wy = $('#dp-w-y', w);
+        const wm = $('#dp-w-m', w);
+        const wd = $('#dp-w-d', w);
+
+        const scrollToVal = (col, list, val, smooth = false) => {
+          const idx = Math.max(0, list.indexOf(val));
+          col.scrollTo({ top: idx * ITEM_H, behavior: smooth ? 'smooth' : 'auto' });
+          $$('.dp-wheel-item', col).forEach((el, i) => el.classList.toggle('on', i === idx));
+        };
+
+        const rebuildDaysAndRefresh = () => {
+          const oldSelY = selY, oldSelM = selM, oldSelD = selD;
+          applySelClamp();
+          viewY = selY; viewM = selM;
+          updatePreview();
+
+          // 월 disabled 표시 갱신
+          $$('.dp-wheel-item', wm).forEach(el => {
+            const m = Number(el.dataset.val);
+            const dis = (maxParts && selY === maxParts[0] && m > maxParts[1]) || (minParts && selY === minParts[0] && m < minParts[1]);
+            el.classList.toggle('dis', !!dis);
+          });
+
+          // 일 목록 길이 또는 경계 변경 시 재구성
+          const newTotalDays = daysInMonth(selY, selM);
+          const curDayItems = $$('.dp-wheel-item', wd);
+          if (curDayItems.length !== newTotalDays) {
+            const newDays = Array.from({ length: newTotalDays }, (_, i) => i + 1);
+            wd.innerHTML = `<div class="dp-wheel-pad"></div>`
+              + newDays.map(d => {
+                const ds = `${selY}-${pad(selM)}-${pad(d)}`;
+                const dis = (maxStr && ds > maxStr) || (minStr && ds < minStr);
+                return `<div class="dp-wheel-item ${d === selD ? 'on' : ''} ${dis ? 'dis' : ''}" data-val="${d}">${d}일</div>`;
+              }).join('')
+              + `<div class="dp-wheel-pad"></div>`;
+            bindItemClicks(wd, newDays, 'd');
+          } else {
+            curDayItems.forEach(el => {
+              const d = Number(el.dataset.val);
+              const ds = `${selY}-${pad(selM)}-${pad(d)}`;
+              const dis = (maxStr && ds > maxStr) || (minStr && ds < minStr);
+              el.classList.toggle('dis', !!dis);
+            });
+          }
+          if (selY !== oldSelY) scrollToVal(wy, years, selY, true);
+          if (selM !== oldSelM) scrollToVal(wm, months, selM, true);
+          const dArr = Array.from({ length: newTotalDays }, (_, i) => i + 1);
+          scrollToVal(wd, dArr, selD, selD !== oldSelD);
+          $$('.dp-wheel-item', wy).forEach(el => el.classList.toggle('on', Number(el.dataset.val) === selY));
+          $$('.dp-wheel-item', wm).forEach(el => el.classList.toggle('on', Number(el.dataset.val) === selM));
+          $$('.dp-wheel-item', wd).forEach(el => el.classList.toggle('on', Number(el.dataset.val) === selD));
+        };
+
+        const bindWheel = (col, getList, key) => {
+          let timer = null;
+          col.onscroll = () => {
+            const list = getList();
+            const idx = Math.max(0, Math.min(list.length - 1, Math.round(col.scrollTop / ITEM_H)));
+            $$('.dp-wheel-item', col).forEach((el, i) => el.classList.toggle('on', i === idx));
+            clearTimeout(timer);
+            timer = setTimeout(() => {
+              const val = list[idx];
+              if (key === 'y') selY = val;
+              else if (key === 'm') selM = val;
+              else selD = val;
+              rebuildDaysAndRefresh();
+            }, 85);
+          };
+        };
+
+        const bindItemClicks = (col, list, key) => {
+          $$('.dp-wheel-item', col).forEach((el, idx) => {
+            el.onclick = () => {
+              const val = list[idx];
+              if (key === 'y') selY = val;
+              else if (key === 'm') selM = val;
+              else selD = val;
+              col.scrollTo({ top: idx * ITEM_H, behavior: 'smooth' });
+              rebuildDaysAndRefresh();
+            };
+          });
+        };
+
+        bindItemClicks(wy, years, 'y');
+        bindItemClicks(wm, months, 'm');
+        bindItemClicks(wd, days, 'd');
+        bindWheel(wy, () => years, 'y');
+        bindWheel(wm, () => months, 'm');
+        bindWheel(wd, () => Array.from({ length: daysInMonth(selY, selM) }, (_, i) => i + 1), 'd');
+
+        // 초기 위치 즉시 중앙 정렬
+        requestAnimationFrame(() => {
+          scrollToVal(wy, years, selY, false);
+          scrollToVal(wm, months, selM, false);
+          scrollToVal(wd, days, selD, false);
+        });
+
+        $('#dp-back-cal', w).onclick = () => {
+          viewY = selY;
+          viewM = selM;
+          mode = 'cal';
+          renderCal();
+        };
+      };
+
+      $('#dp-today', w).onclick = () => {
+        const t = clampDateStr(today);
+        [selY, selM, selD] = t.split('-').map(Number);
+        viewY = selY; viewM = selM;
+        updatePreview();
+        if (mode === 'wheel') renderWheel();
+        else renderCal();
+      };
+      $('#dp-cancel', w).onclick = () => { Modal.close(w); resolve(null); };
+      $('#dp-ok', w).onclick = () => {
+        applySelClamp();
+        const result = curStr();
+        Modal.close(w);
+        resolve(result);
+      };
+
+      renderCal();
+    });
   },
 
   /* ===================== 주간 리포트 (기본값: 지금 시점 + 최근 주일 순서 선택 + 날짜 직접 지정) ===================== */
@@ -1562,17 +1889,42 @@ const Admin = {
   async tab_manual(body) {
     const ms = await Store.membersWithStats();
     const now = new Date();
+    const todayIso = fmtDate(now);
+    const fmtManDateLabel = s => {
+      if (!s) return '날짜 선택';
+      const [y, m, d] = s.split('-').map(Number);
+      return `📅 ${y}년 ${m}월 ${d}일 (${weekdayOf(s)})`;
+    };
     body.innerHTML = `
       <div class="card"><h3>수동 출석 추가</h3>
         <form class="mform" id="man">
           <label>소속 ${this.unitSelect('man-unit')}</label>
           <label>이름 <select id="man-m"><option value="">먼저 소속을 선택하세요</option></select></label>
-          <div class="two"><label>날짜 <input type="date" id="man-d" value="${fmtDate(now)}" max="${fmtDate(now)}"></label>
-          <label>시간 <input type="time" id="man-t" value="${fmtTime(now)}"></label></div>
+          <div class="two">
+            <label>날짜
+              <input type="hidden" id="man-d" value="${todayIso}">
+              <button type="button" id="man-d-btn" class="dp-trigger-btn">
+                <span id="man-d-label">${fmtManDateLabel(todayIso)}</span>
+                <span class="dp-trigger-caret">▾</span>
+              </button>
+            </label>
+            <label>시간 <input type="time" id="man-t" value="${fmtTime(now)}"></label>
+          </div>
           <label>사유 (필수) <textarea id="man-r" rows="2" placeholder="예) 공기계 고장으로 수기 명단 확인 / 근무로 늦게 도착"></textarea></label>
           <button class="btn primary" type="submit">출석 추가</button>
         </form></div>
       <h3>최근 수동 보정 기록</h3><div id="man-list"></div>`;
+    $('#man-d-btn').onclick = async () => {
+      const picked = await this.openDatePicker({
+        value: $('#man-d').value || todayIso,
+        max: todayIso,
+        title: '수동 출석 날짜 선택',
+      });
+      if (picked) {
+        $('#man-d').value = picked;
+        $('#man-d-label').textContent = fmtManDateLabel(picked);
+      }
+    };
     $('#man-unit').onchange = e => {
       const { unit, company } = this.parseUnit(e.target.value || '|');
       const list = ms.filter(m => m.unit === unit && (m.company || null) === company).sort(koSort);
@@ -3499,6 +3851,7 @@ const Admin = {
         </form>
         <div id="bk-status" style="margin-top:.8rem"></div>
         <div class="row" style="margin-top:.8rem;padding-top:.8rem;border-top:1px solid #eef0f3">
+          <button class="btn ghost small" id="cloud-repair-photos" ${apiUrl ? '' : 'disabled'} style="border-color:#2563eb;color:#1e40af">📸 이 기기 누락 사진 서버로 재전송</button>
           <button class="btn ghost small" id="cloud-push" ${apiUrl ? '' : 'disabled'}>☁️↑ 이 기기 데이터 → 서버로 전체 업로드</button>
           <button class="btn ghost small" id="cloud-pull" ${apiUrl ? '' : 'disabled'}>☁️↓ 서버 데이터 → 이 기기로 전체 복원 (데스크탑/새 기기 동기화)</button>
         </div>
@@ -3627,10 +3980,32 @@ const Admin = {
     const flushBtn = $('#bf-flush');
     if (flushBtn) flushBtn.onclick = async () => {
       flushBtn.disabled = true; flushBtn.textContent = '동기화 중…';
+      await Backend.repairMissingPhotosOnServer().catch(() => {});
       await Backend.syncFromServerIfChanged(true);
       if (Backend.lastError) await Modal.alert('동기화 오류: ' + esc(Backend.lastError));
       else await Modal.alert('서버와 최신 상태로 동기화했습니다.');
       this.render();
+    };
+
+    const repairBtn = $('#cloud-repair-photos');
+    if (repairBtn) repairBtn.onclick = async () => {
+      const prog = Modal.open(`<h3>📸 누락 사진 서버 점검·재전송</h3><p class="modal-msg small" id="rp-msg">이 기기에 저장된 출석 사진을 서버와 대조하는 중…</p>`);
+      try {
+        const r = await Backend.repairMissingPhotosOnServer({
+          verifyOnServer: true,
+          onProgress: (_i, _t, msg) => { const el = $('#rp-msg', prog); if (el) el.textContent = msg; },
+        });
+        Modal.close(prog);
+        if (r.queued > 0) {
+          await Modal.alert(`<b>누락·미동기화 사진 ${r.queued}장</b>을 안전 압축해 서버로 전송 완료했습니다!<br><span class="muted">이제 다른 스마트폰에서 [🔄 서버 동기화]를 누르면 모든 사진이 정상 표시됩니다.</span>`, '사진 동기화 완료');
+        } else {
+          await Modal.alert(`이 기기에 보관된 출석 사진 <b>${r.checked}장</b>을 점검했으며, 서버에 누락된 사진이 없습니다.`, '점검 완료');
+        }
+        this.render();
+      } catch (err) {
+        Modal.close(prog);
+        await Modal.alert('사진 재전송 중 오류: ' + esc(err.message || err));
+      }
     };
 
     $('#cloud-push').onclick = async () => {
